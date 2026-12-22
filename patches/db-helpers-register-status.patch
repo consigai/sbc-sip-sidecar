@@ -1,0 +1,11 @@
+--- a/lib/update-carrier-register-status-by-sid.js
++++ b/lib/update-carrier-register-status-by-sid.js
+@@ -8,7 +8,7 @@
+  */
+ async function updateVoipCarriersRegisterStatus(pool, logger, sid, value) {
+   try {
+-    await pool.execute(sql, [value, sid]);
++    await pool.promise().execute(sql, [value, sid]);
+   } catch (err) {
+     logger.error({err}, 'Error updating Voip Carriers Register Status to the database');
+   }

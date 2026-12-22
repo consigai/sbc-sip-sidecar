@@ -7,6 +7,7 @@ WORKDIR /opt/app/
 FROM base AS build
 
 COPY package.json package-lock.json ./
+COPY patches ./patches
 
 RUN npm ci
 
