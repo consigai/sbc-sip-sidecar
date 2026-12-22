@@ -4,6 +4,11 @@ const {
   JAMBONES_MYSQL_USER,
   JAMBONES_MYSQL_PASSWORD,
   JAMBONES_MYSQL_DATABASE,
+  JAMBONES_MYSQL_WRITE_HOST,
+  JAMBONES_MYSQL_WRITE_USER,
+  JAMBONES_MYSQL_WRITE_PASSWORD,
+  JAMBONES_MYSQL_WRITE_DATABASE,
+  JAMBONES_MYSQL_WRITE_PORT,
   JAMBONES_REDIS_SENTINEL_MASTER_NAME,
   JAMBONES_REDIS_SENTINELS,
   JAMBONES_REDIS_HOST,
@@ -44,13 +49,14 @@ const Srf = require('drachtio-srf');
 const srf = new Srf();
 const StatsCollector = require('@jambonz/stats-collector');
 const stats = new StatsCollector(logger);
-const { initLocals, rejectIpv4, checkCache, checkAccountLimits } = require('./lib/middleware');
+const { initLocals, rejectIpv4, checkCache, checkAccountLimits, enforceDeviceLimits } = require('./lib/middleware');
 const responseTime = require('drachtio-mw-response-time');
 const regParser = require('drachtio-mw-registration-parser');
 const Registrar = require('./lib/registrar');
 const digestChallenge = require('@jambonz/digest-utils');
 const debug = require('debug')('jambonz:sbc-registrar');
 const {
+  pool,
   lookupAuthHook,
   lookupAllVoipCarriers,
   lookupSipGatewaysByCarrier,
@@ -65,7 +71,8 @@ const {
   lookupCarrierBySid,
   lookupSystemInformation,
   updateCarrierBySid,
-  lookupAccountBySid
+  lookupAccountBySid,
+  lookupAuthCarriersForAccountAndSP
 } = require('@jambonz/db-helpers')({
   host: JAMBONES_MYSQL_HOST,
   user: JAMBONES_MYSQL_USER,
@@ -73,7 +80,15 @@ const {
   password: JAMBONES_MYSQL_PASSWORD,
   database: JAMBONES_MYSQL_DATABASE,
   connectionLimit: JAMBONES_MYSQL_CONNECTION_LIMIT || 10
-}, logger);
+}, logger, JAMBONES_MYSQL_WRITE_HOST && JAMBONES_MYSQL_WRITE_USER &&
+  JAMBONES_MYSQL_WRITE_PASSWORD && JAMBONES_MYSQL_WRITE_DATABASE ? {
+    host: JAMBONES_MYSQL_WRITE_HOST,
+    user: JAMBONES_MYSQL_WRITE_USER,
+    port: JAMBONES_MYSQL_WRITE_PORT || 3306,
+    password: JAMBONES_MYSQL_WRITE_PASSWORD,
+    database: JAMBONES_MYSQL_WRITE_DATABASE,
+    connectionLimit: JAMBONES_MYSQL_CONNECTION_LIMIT || 10
+  } : null);
 const {
   writeAlerts,
   AlertType
@@ -88,6 +103,7 @@ const {
   addKey,
   addKeyNx,
   retrieveKey,
+  deleteKey,
   addToSet,
   removeFromSet,
   isMemberOfSet,
@@ -104,6 +120,7 @@ srf.locals = {
   ...srf.locals,
   logger,
   stats,
+  pool,
   addToSet, removeFromSet, isMemberOfSet, retrieveSet,
   registrar: new Registrar(logger, client),
   dbHelpers: {
@@ -119,13 +136,15 @@ srf.locals = {
     updateSipGatewayBySid,
     lookupCarrierBySid,
     lookupSystemInformation,
-    updateCarrierBySid
+    updateCarrierBySid,
+    lookupAuthCarriersForAccountAndSP
   },
   realtimeDbHelpers: {
     client,
     addKey,
     addKeyNx,
     retrieveKey,
+    deleteKey,
     retrieveSet,
     createEphemeralGateway,
     deleteEphemeralGateway
@@ -138,11 +157,18 @@ const cidrs = cidrsEnv
   .split(',')
   .map((s) => s.trim());
 const matcher = new CIDRMatcher(cidrs);
+srf.locals.matcher = matcher;
 
 srf.connect({ host: DRACHTIO_HOST, port: DRACHTIO_PORT, secret: DRACHTIO_SECRET });
+let drachtioConnected = false;
+let sbcKeepAliveTimer;
 srf.on('connect', (err, hp, version, localHostports) => {
   if (err) return logger.error({ err }, 'Error connecting to drachtio server');
-  logger.info(`connected to drachtio listening on ${hp}, local hostports: ${localHostports}`);
+  // drachtio-srf re-emits 'connect' on every reconnect; distinguish a reconnect from first connect
+  const isReconnect = drachtioConnected;
+  drachtioConnected = true;
+  logger.info(`connected to drachtio ${version} listening on ${hp}, local hostports: ${localHostports}`);
+  srf.locals.drachtioVersion = version || null;
 
   if (localHostports) {
     const locals = localHostports.split(',');
@@ -217,19 +243,22 @@ srf.on('connect', (err, hp, version, localHostports) => {
 
   logger.info({ips: [...mapOfPublicAddresses.entries()]}, 'drachtio sip public contacts');
 
-  mapOfPublicAddresses.forEach((addr) => {
-    addSbcAddress(addr.ipv4, addr.port, addr.tls_port, addr.wss_port);
-    // keep alive for this SBC
-    setTimeout(() => {
-      addSbcAddress(addr.ipv4, addr.port, addr.tls_port, addr.wss_port);
-    }, interval);
-  });
-
-  // first start up, clean sbc address
-  cleanSbcAddresses();
-  setTimeout(() => {
-    cleanSbcAddresses();
-  }, interval);
+  /* Register this SBC's public addresses and keep them alive.
+     addSbcAddress() refreshes the row's last_updated, and cleanSbcAddresses() (run here and by
+     every other sidecar in the cluster) deletes rows older than DEAD_SBC_IN_SECOND, so the
+     refresh MUST recur for as long as this process lives.  We reap stale rows only after
+     refreshing our own, so the cleaner can never run ahead of this SBC's first keepalive. */
+  const sbcKeepAlive = async() => {
+    for (const addr of mapOfPublicAddresses.values()) {
+      await addSbcAddress(addr.ipv4, addr.port, addr.tls_port, addr.wss_port);
+    }
+    await cleanSbcAddresses();
+  };
+  sbcKeepAlive();
+  // drachtio re-emits 'connect' on reconnect (possibly with different contacts): replace, don't stack
+  if (sbcKeepAliveTimer) clearInterval(sbcKeepAliveTimer);
+  sbcKeepAliveTimer = setInterval(sbcKeepAlive, interval);
+  sbcKeepAliveTimer.unref();
 
   /**
    * JAMBONES_REGBOT_DISABLED: skip carrier SIP registration on this instance.
@@ -247,6 +276,15 @@ srf.on('connect', (err, hp, version, localHostports) => {
   }
   // Start Options bot
   require('./lib/sip-trunk-options-ping')(logger, srf);
+
+  /* on a reconnect after a drachtio restart, the initial startup above is a no-op
+     (guarded by `initialized`), so force the surviving regbots to re-register */
+  if (isReconnect) {
+    logger.info('drachtio reconnected — resyncing regbots');
+    // eslint-disable-next-line promise/no-promise-in-callback
+    require('./lib/sip-trunk-register').resync(logger, srf)
+      .catch((e) => logger.error({ err: e }, 'regbot resync after reconnect failed'));
+  }
 });
 
 if (NODE_ENV === 'test') {
@@ -272,7 +310,8 @@ srf.use('register', [
   regParser,
   checkCache,
   checkAccountLimits,
-  digestChallenge]);
+  digestChallenge,
+  enforceDeviceLimits]);
 
 srf.use('options', [
   initLocals

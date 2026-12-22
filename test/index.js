@@ -1,9 +1,16 @@
+require('./unique-gateways-unit-test');
 require('./docker_start');
 require('./create-test-db');
 require('./regbot-tests');
 require('./regbot-unit-test');
+require('./registered-proxy-unit-test');
+require('./regbot-concurrent-rebuild-test');
+require('./regbot-reconnect-test');
+require('./regbot-handoff-test');
 require('./sip-register-tests');
+require('./registered-transport-tests');
 require('./sip-options-tests');
+require('./options-shared-expiry-test');
 require('./cli-tests');
 require('./docker_stop');
 require('./utils');
